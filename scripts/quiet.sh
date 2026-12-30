@@ -9,6 +9,6 @@ if "$@" >"$RUNNER_TEMP/logs/$name.log" 2>&1; then
   echo "$name: ok"
 else
   status=$?
-  echo "::error::$name failed (exit $status). Its output is in the encrypted log artifact (see README)."
+  echo "::error::$name failed (exit $status). Its output is in the encrypted log artifact."
   exit "$status"
 fi
