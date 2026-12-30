@@ -97,49 +97,9 @@ jobs:
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Sign the app
-        if: env.SIGN == 'true'
-        uses: azure/artifact-signing-action@v2
-        with:
-          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
-          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
-          certificate-profile-name: ${{ vars.AZURE_CERTIFICATE_PROFILE }}
-          files: ${{ github.workspace }}/src/target/dist/emu-vsm.exe
-          file-digest: SHA256
-          timestamp-rfc3161: http://timestamp.acs.microsoft.com
-          timestamp-digest: SHA256
-
-      - name: Package
+      - name: Package and sign
         working-directory: src
-        env:
-          VERSION: ${{ inputs.version }}
-        run: |
-          # Already built: building again could replace the signed executable.
-          sed -i '/^before-packaging-command/d' Packager.toml
-          ../public/scripts/quiet.sh package cargo packager -c Packager.toml --formats nsis
-          mv target/packages/emu-vsm_*-setup.exe "target/packages/emu-vsm-setup-$VERSION-x64.exe"
-
-      - name: Sign the installer
-        if: env.SIGN == 'true'
-        uses: azure/artifact-signing-action@v2
-        with:
-          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
-          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
-          certificate-profile-name: ${{ vars.AZURE_CERTIFICATE_PROFILE }}
-          files-folder: ${{ github.workspace }}/src/target/packages
-          files-folder-filter: exe
-          file-digest: SHA256
-          timestamp-rfc3161: http://timestamp.acs.microsoft.com
-          timestamp-digest: SHA256
-
-      - name: Check the signatures
-        if: env.SIGN == 'true'
-        shell: pwsh
-        run: |
-          foreach ($file in @(Get-ChildItem src/target/packages/emu-vsm-setup-*.exe) + @(Get-Item src/target/dist/emu-vsm.exe)) {
-            $status = (Get-AuthenticodeSignature $file).Status
-            if ($status -ne 'Valid') { throw "$($file.Name): $status" }
-          }
+        run: ../public/scripts/quiet.sh package pwsh -NoProfile -File scripts/windows-installer.ps1 -Target target ${{ env.SIGN != 'true' && '-Unsigned' || '' }}
 
       - uses: actions/upload-artifact@v7
         with:
