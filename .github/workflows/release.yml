@@ -104,17 +104,20 @@ jobs:
           endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
           signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
           certificate-profile-name: ${{ vars.AZURE_CERTIFICATE_PROFILE }}
-          files: ${{ github.workspace }}/src/target/dist/vsm-app.exe
+          files: ${{ github.workspace }}/src/target/dist/emu-vsm.exe
           file-digest: SHA256
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
 
       - name: Package
         working-directory: src
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
           # Already built: building again could replace the signed executable.
           sed -i '/^before-packaging-command/d' Packager.toml
           ../public/scripts/quiet.sh package cargo packager -c Packager.toml --formats nsis
+          mv target/packages/emu-vsm_*-setup.exe "target/packages/emu-vsm-setup-$VERSION-x64.exe"
 
       - name: Sign the installer
         if: env.SIGN == 'true'
@@ -133,7 +136,7 @@ jobs:
         if: env.SIGN == 'true'
         shell: pwsh
         run: |
-          foreach ($file in @(Get-ChildItem src/target/packages/*-setup.exe) + @(Get-Item src/target/dist/vsm-app.exe)) {
+          foreach ($file in @(Get-ChildItem src/target/packages/emu-vsm-setup-*.exe) + @(Get-Item src/target/dist/emu-vsm.exe)) {
             $status = (Get-AuthenticodeSignature $file).Status
             if ($status -ne 'Valid') { throw "$($file.Name): $status" }
           }
@@ -141,7 +144,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: installer-windows
-          path: src/target/packages/*-setup.exe
+          path: src/target/packages/emu-vsm-setup-*.exe
           if-no-files-found: error
       - name: Encrypt logs
         if: failure()
