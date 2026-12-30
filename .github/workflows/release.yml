@@ -255,4 +255,4 @@ jobs:
           (cd dist && sha256sum -- * >SHA256SUMS)
           title="Emu VSM $VERSION"
           [ "$UNSIGNED" = true ] && title="$title (unsigned test build, do not publish)"
-          gh release create "v$VERSION" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --title "$title" --notes ""
+          gh release create "v$VERSION" dist/* --repo "$GITHUB_REPOSITORY" --draft --title "$title" --notes ""
