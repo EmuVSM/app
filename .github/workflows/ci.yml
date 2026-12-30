@@ -1,0 +1,148 @@
+name: CI
+
+# The full gates for the private source, run here because public repositories
+# have free runners. There is deliberately no pull_request trigger: nothing a
+# stranger sends may run with access to the source.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit of the source repository
+        default: master
+        type: string
+  workflow_call:
+    inputs:
+      ref:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ inputs.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Without debug information the app's build fits on the runners' disks.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: public
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: EmuVSM/emu-vsm
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          path: src
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+          targets: thumbv7m-none-eabi
+      - uses: taiki-e/install-action@b3d649289db282fb5cba0b1d9b6407de2aa43a04 # nextest
+
+      # Downloads of public crates only. `target` holds compiled private code and
+      # must never be cached here: forks can read a public repository's caches.
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: cargo-${{ runner.os }}-${{ hashFiles('src/Cargo.lock') }}
+
+      - name: System libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev
+
+      - name: stm32-data
+        run: git clone --quiet --depth 1 https://github.com/embassy-rs/stm32-data "$RUNNER_TEMP/stm32-data"
+
+      - name: Gates (fmt, clippy, nextest, laws, hero)
+        working-directory: src
+        env:
+          STM32_DATA_DIR: ${{ runner.temp }}/stm32-data
+        run: ../public/scripts/quiet.sh gates cargo xtask ci --no-perf
+
+      - name: Firmware with the hse72 feature
+        working-directory: src/firmware/stm32
+        run: ../../../public/scripts/quiet.sh hse72 cargo build --release --features hse72 --target-dir target/hse72
+
+      - name: Third-party notices
+        working-directory: src
+        run: ../public/scripts/quiet.sh notices cargo xtask notices
+
+      - name: Encrypt logs
+        if: failure()
+        env:
+          LOG_PASSPHRASE: ${{ secrets.LOG_PASSPHRASE }}
+        run: public/scripts/seal-logs.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: failure()
+        with:
+          name: logs-${{ matrix.os }}
+          path: logs.tar.gz.enc
+          if-no-files-found: ignore
+          retention-days: 7
+
+  perf:
+    name: perf (ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: public
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: EmuVSM/emu-vsm
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          path: src
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+          targets: thumbv7m-none-eabi
+
+      - name: Perf gate
+        working-directory: src
+        run: ../public/scripts/quiet.sh perf cargo xtask bench --enforce
+
+      # Timings only.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: bench-json
+          path: src/target/bench.json
+          if-no-files-found: ignore
+
+      - name: Encrypt logs
+        if: failure()
+        env:
+          LOG_PASSPHRASE: ${{ secrets.LOG_PASSPHRASE }}
+        run: public/scripts/seal-logs.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: failure()
+        with:
+          name: logs-perf
+          path: logs.tar.gz.enc
+          if-no-files-found: ignore
+          retention-days: 7

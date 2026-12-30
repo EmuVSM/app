@@ -1,0 +1,303 @@
+name: Release
+
+# Builds, signs and uploads the installers as a DRAFT release. A person tries the
+# installers and publishes it. A version is never overwritten.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version, as in the source Cargo.toml (e.g. 0.1.0)"
+        required: true
+        type: string
+      ref:
+        description: Tag or commit of the source repository (default v<version>)
+        type: string
+      allow_unsigned:
+        description: Build even where signing is not configured (for trying the pipeline)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.version }}
+
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.pin.outputs.sha }}
+    steps:
+      - name: Check the version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "::error::not a version"; exit 1; }
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: EmuVSM/emu-vsm
+          ref: ${{ inputs.ref || format('v{0}', inputs.version) }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+      # Every job builds this one commit, even if the tag moves meanwhile.
+      - id: pin
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          grep -qxF "version = \"$VERSION\"" Cargo.toml || { echo "::error::the source is not version $VERSION"; exit 1; }
+          echo "sha=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"
+
+  gates:
+    needs: source
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.source.outputs.sha }}
+    secrets: inherit
+
+  windows:
+    needs: [source, gates]
+    runs-on: windows-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+      AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+      AZURE_CERTIFICATE_PROFILE: ${{ vars.AZURE_CERTIFICATE_PROFILE }}
+      SIGN: ${{ vars.AZURE_CLIENT_ID != '' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Signing is configured
+        if: env.SIGN != 'true' && !inputs.allow_unsigned
+        run: |
+          echo "::error::the AZURE_* variables are not set"
+          exit 1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: public
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: EmuVSM/emu-vsm
+          ref: ${{ needs.source.outputs.sha }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          path: src
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+          targets: thumbv7m-none-eabi
+
+      - name: Tools
+        run: public/scripts/quiet.sh tools cargo install cargo-packager --version 0.11.8 --locked
+      # Before signing in, so that no build script of a dependency sees an Azure
+      # session and the session does not expire during the build.
+      - name: Build
+        working-directory: src
+        run: ../public/scripts/quiet.sh build cargo xtask dist
+
+      - name: Signing module
+        if: env.SIGN == 'true'
+        shell: pwsh
+        run: Install-Module -Name ArtifactSigning -RequiredVersion 0.1.22 -Force -Repository PSGallery
+      - uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3
+        if: env.SIGN == 'true'
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign with our command
+        if: env.SIGN == 'true'
+        shell: pwsh
+        run: |
+          # cargo-packager splits the command on spaces: the path must have none.
+          $script = "$env:GITHUB_WORKSPACE/public/scripts/sign-windows.ps1" -replace '\\', '/'
+          if ($script.Contains(' ')) { throw 'the workspace path has a space' }
+          $config = Get-Content src/Packager.toml -Raw
+          if ($config -notmatch '(?m)^\[windows\]\r?$') { throw 'Packager.toml has no [windows] table' }
+          $line = "sign-command = 'pwsh -NoProfile -File $script %1'"
+          $config -replace '(?m)^\[windows\]\r?$', "[windows]`n$line" | Set-Content src/Packager.toml
+
+      - name: Package
+        working-directory: src
+        run: ../public/scripts/quiet.sh package cargo packager -c Packager.toml --formats nsis
+
+      - name: Check the signatures
+        if: env.SIGN == 'true'
+        shell: pwsh
+        run: |
+          foreach ($file in @(Get-ChildItem src/target/packages/*-setup.exe) + @(Get-Item src/target/dist/vsm-app.exe)) {
+            $status = (Get-AuthenticodeSignature $file).Status
+            if ($status -ne 'Valid') { throw "$($file.Name): $status" }
+          }
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: installer-windows
+          path: src/target/packages/*-setup.exe
+          if-no-files-found: error
+      - name: Encrypt logs
+        if: failure()
+        env:
+          LOG_PASSPHRASE: ${{ secrets.LOG_PASSPHRASE }}
+        run: public/scripts/seal-logs.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: failure()
+        with:
+          name: logs-release-windows
+          path: logs.tar.gz.enc
+          if-no-files-found: ignore
+          retention-days: 7
+
+  macos:
+    needs: [source, gates]
+    runs-on: macos-latest
+    environment: release
+    env:
+      SIGN: ${{ vars.APPLE_SIGNING_IDENTITY != '' }}
+    steps:
+      - name: Signing is configured
+        if: env.SIGN != 'true' && !inputs.allow_unsigned
+        run: |
+          echo "::error::APPLE_SIGNING_IDENTITY is not set"
+          exit 1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: public
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: EmuVSM/emu-vsm
+          ref: ${{ needs.source.outputs.sha }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          path: src
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+          targets: thumbv7m-none-eabi
+      - name: Tools
+        run: public/scripts/quiet.sh tools cargo install cargo-packager --version 0.11.8 --locked
+      - name: Build
+        working-directory: src
+        run: ../public/scripts/quiet.sh build cargo xtask dist
+
+      - name: Sign and package
+        working-directory: src
+        env:
+          IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+          CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY: ${{ vars.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ vars.APPLE_API_ISSUER }}
+          API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+        run: |
+          if [ "$SIGN" = true ]; then
+            # cargo-packager reads the identity only from its settings file.
+            grep -qx '\[macos\]' Packager.toml
+            awk -v id="$IDENTITY" '{ print } $0 == "[macos]" { print "signing-identity = \"" id "\"" }' Packager.toml >Packager.signed
+            mv Packager.signed Packager.toml
+            export APPLE_CERTIFICATE="$CERTIFICATE" APPLE_CERTIFICATE_PASSWORD="$CERTIFICATE_PASSWORD"
+            export APPLE_API_KEY_PATH="$RUNNER_TEMP/AuthKey_$APPLE_API_KEY.p8"
+            (umask 077 && printf '%s\n' "$API_KEY_P8" >"$APPLE_API_KEY_PATH")
+          fi
+          ../public/scripts/quiet.sh package cargo packager -c Packager.toml --formats dmg
+          if [ "$SIGN" = true ]; then
+            # The packager notarizes the app, not the disk image around it.
+            dmg=$(ls target/packages/*.dmg)
+            ../public/scripts/quiet.sh notarize xcrun notarytool submit "$dmg" --wait \
+              --key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER"
+            ../public/scripts/quiet.sh staple xcrun stapler staple "$dmg"
+            ../public/scripts/quiet.sh assess spctl --assess --type open --context context:primary-signature "$dmg"
+          fi
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: installer-macos
+          path: src/target/packages/*.dmg
+          if-no-files-found: error
+      - name: Encrypt logs
+        if: failure()
+        env:
+          LOG_PASSPHRASE: ${{ secrets.LOG_PASSPHRASE }}
+        run: public/scripts/seal-logs.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: failure()
+        with:
+          name: logs-release-macos
+          path: logs.tar.gz.enc
+          if-no-files-found: ignore
+          retention-days: 7
+
+  linux:
+    needs: [source, gates]
+    # The oldest runner: an AppImage needs a glibc at least as new as its builder's.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: public
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: EmuVSM/emu-vsm
+          ref: ${{ needs.source.outputs.sha }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          path: src
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.100.1"
+          targets: thumbv7m-none-eabi
+      - name: System libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev libfuse2
+      - name: Tools
+        run: public/scripts/quiet.sh tools cargo install cargo-packager --version 0.11.8 --locked
+      - name: Package
+        working-directory: src
+        run: ../public/scripts/quiet.sh package cargo packager -c Packager.toml --formats appimage
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: installer-linux
+          path: src/target/packages/*.AppImage
+          if-no-files-found: error
+      - name: Encrypt logs
+        if: failure()
+        env:
+          LOG_PASSPHRASE: ${{ secrets.LOG_PASSPHRASE }}
+        run: public/scripts/seal-logs.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: failure()
+        with:
+          name: logs-release-linux
+          path: logs.tar.gz.enc
+          if-no-files-found: ignore
+          retention-days: 7
+
+  publish:
+    needs: [source, windows, macos, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: installer-*
+          merge-multiple: true
+          path: dist
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          UNSIGNED: ${{ inputs.allow_unsigned }}
+        run: |
+          (cd dist && sha256sum -- * >SHA256SUMS)
+          title="Emu VSM $VERSION"
+          [ "$UNSIGNED" = true ] && title="$title (unsigned test build, do not publish)"
+          gh release create "v$VERSION" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --title "$title" --notes ""

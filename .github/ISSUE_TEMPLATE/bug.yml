@@ -1,0 +1,32 @@
+name: Problem
+description: Something does not work, or simulates wrongly.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Emu VSM version
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Operating system
+      placeholder: macOS 15.2, Windows 11 x64, Ubuntu 26.04
+    validations:
+      required: true
+  - type: markdown
+    attributes:
+      value: Issues are public. Do not attach projects or firmware you cannot share.
