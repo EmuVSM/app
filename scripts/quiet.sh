@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
 # usage: quiet.sh <step-name> <command...>
-#
-# The logs of this repository are public and the source being built is not:
-# compiler and test output quotes it. So a step's output goes to a file, and the
-# public log says only whether it passed.
+# Keeps output out of the public log, where it would quote private source.
 set -euo pipefail
 name=$1
 shift

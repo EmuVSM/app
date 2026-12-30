@@ -14,7 +14,8 @@ Emu VSM is proprietary software. This repository holds no source code. It is whe
 
 The workflows here check out the private source, then test, package and sign it. They are started by
 hand (Actions tab, "Run workflow"): `CI` for the gates on any branch, `Release` for a version. A
-release is created as a draft; try the installers, then publish it.
+release is created as a draft; try the installers, then publish it. The Windows app and
+installer are signed; the uninstaller, which NSIS generates inside the installer, is not.
 
 ### Settings
 

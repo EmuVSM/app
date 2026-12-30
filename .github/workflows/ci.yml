@@ -1,8 +1,6 @@
 name: CI
 
-# The full gates for the private source, run here because public repositories
-# have free runners. There is deliberately no pull_request trigger: nothing a
-# stranger sends may run with access to the source.
+# No pull_request trigger: a stranger's code must not run with access to the source.
 on:
   workflow_dispatch:
     inputs:
@@ -35,13 +33,12 @@ jobs:
       run:
         shell: bash
     env:
-      # Without debug information the app's build fits on the runners' disks.
       CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@v7
         with:
           path: public
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@v7
         with:
           repository: EmuVSM/emu-vsm
           ref: ${{ inputs.ref }}
@@ -49,16 +46,14 @@ jobs:
           persist-credentials: false
           path: src
 
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
-          toolchain: "1.100.1"
           components: rustfmt, clippy
           targets: thumbv7m-none-eabi
-      - uses: taiki-e/install-action@b3d649289db282fb5cba0b1d9b6407de2aa43a04 # nextest
+      - uses: taiki-e/install-action@nextest
 
-      # Downloads of public crates only. `target` holds compiled private code and
-      # must never be cached here: forks can read a public repository's caches.
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      # Never cache target/: forks can read a public repository's caches.
+      - uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -95,7 +90,7 @@ jobs:
         env:
           LOG_PASSPHRASE: ${{ secrets.LOG_PASSPHRASE }}
         run: public/scripts/seal-logs.sh
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: logs-${{ matrix.os }}
@@ -107,27 +102,25 @@ jobs:
     name: perf (ubuntu)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@v7
         with:
           path: public
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@v7
         with:
           repository: EmuVSM/emu-vsm
           ref: ${{ inputs.ref }}
           ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
           persist-credentials: false
           path: src
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
-          toolchain: "1.100.1"
           targets: thumbv7m-none-eabi
 
       - name: Perf gate
         working-directory: src
         run: ../public/scripts/quiet.sh perf cargo xtask bench --enforce
 
-      # Timings only.
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: bench-json
@@ -139,7 +132,7 @@ jobs:
         env:
           LOG_PASSPHRASE: ${{ secrets.LOG_PASSPHRASE }}
         run: public/scripts/seal-logs.sh
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: logs-perf

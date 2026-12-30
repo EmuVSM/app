@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Encrypt the step logs with LOG_PASSPHRASE so they can be uploaded as an
-# artifact. Without a passphrase nothing is written: a plain log never leaves
-# the runner.
+# Encrypt the step logs for upload. A plain log never leaves the runner.
 set -euo pipefail
 if [ -z "${LOG_PASSPHRASE:-}" ]; then
   echo "LOG_PASSPHRASE is not set: the logs are discarded with the runner."

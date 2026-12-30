@@ -1,7 +1,5 @@
 name: Release
 
-# Builds, signs and uploads the installers as a DRAFT release. A person tries the
-# installers and publishes it. A version is never overwritten.
 on:
   workflow_dispatch:
     inputs:
@@ -34,13 +32,12 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "::error::not a version"; exit 1; }
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@v7
         with:
           repository: EmuVSM/emu-vsm
           ref: ${{ inputs.ref || format('v{0}', inputs.version) }}
           ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
           persist-credentials: false
-      # Every job builds this one commit, even if the tag moves meanwhile.
       - id: pin
         env:
           VERSION: ${{ inputs.version }}
@@ -63,9 +60,6 @@ jobs:
       contents: read
       id-token: write
     env:
-      AZURE_SIGNING_ENDPOINT: ${{ vars.AZURE_SIGNING_ENDPOINT }}
-      AZURE_SIGNING_ACCOUNT: ${{ vars.AZURE_SIGNING_ACCOUNT }}
-      AZURE_CERTIFICATE_PROFILE: ${{ vars.AZURE_CERTIFICATE_PROFILE }}
       SIGN: ${{ vars.AZURE_CLIENT_ID != '' }}
     defaults:
       run:
@@ -76,55 +70,64 @@ jobs:
         run: |
           echo "::error::the AZURE_* variables are not set"
           exit 1
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@v7
         with:
           path: public
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@v7
         with:
           repository: EmuVSM/emu-vsm
           ref: ${{ needs.source.outputs.sha }}
           ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
           persist-credentials: false
           path: src
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
-          toolchain: "1.100.1"
           targets: thumbv7m-none-eabi
 
       - name: Tools
         run: public/scripts/quiet.sh tools cargo install cargo-packager --version 0.11.8 --locked
-      # Before signing in, so that no build script of a dependency sees an Azure
-      # session and the session does not expire during the build.
       - name: Build
         working-directory: src
         run: ../public/scripts/quiet.sh build cargo xtask dist
 
-      - name: Signing module
-        if: env.SIGN == 'true'
-        shell: pwsh
-        run: Install-Module -Name ArtifactSigning -RequiredVersion 0.1.22 -Force -Repository PSGallery
-      - uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3
+      - uses: azure/login@v3
         if: env.SIGN == 'true'
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Sign with our command
+      - name: Sign the app
         if: env.SIGN == 'true'
-        shell: pwsh
-        run: |
-          # cargo-packager splits the command on spaces: the path must have none.
-          $script = "$env:GITHUB_WORKSPACE/public/scripts/sign-windows.ps1" -replace '\\', '/'
-          if ($script.Contains(' ')) { throw 'the workspace path has a space' }
-          $config = Get-Content src/Packager.toml -Raw
-          if ($config -notmatch '(?m)^\[windows\]\r?$') { throw 'Packager.toml has no [windows] table' }
-          $line = "sign-command = 'pwsh -NoProfile -File $script %1'"
-          $config -replace '(?m)^\[windows\]\r?$', "[windows]`n$line" | Set-Content src/Packager.toml
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_CERTIFICATE_PROFILE }}
+          files: ${{ github.workspace }}/src/target/dist/vsm-app.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
 
       - name: Package
         working-directory: src
-        run: ../public/scripts/quiet.sh package cargo packager -c Packager.toml --formats nsis
+        run: |
+          # Already built: building again could replace the signed executable.
+          sed -i '/^before-packaging-command/d' Packager.toml
+          ../public/scripts/quiet.sh package cargo packager -c Packager.toml --formats nsis
+
+      - name: Sign the installer
+        if: env.SIGN == 'true'
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_CERTIFICATE_PROFILE }}
+          files-folder: ${{ github.workspace }}/src/target/packages
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
 
       - name: Check the signatures
         if: env.SIGN == 'true'
@@ -135,7 +138,7 @@ jobs:
             if ($status -ne 'Valid') { throw "$($file.Name): $status" }
           }
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@v7
         with:
           name: installer-windows
           path: src/target/packages/*-setup.exe
@@ -145,7 +148,7 @@ jobs:
         env:
           LOG_PASSPHRASE: ${{ secrets.LOG_PASSPHRASE }}
         run: public/scripts/seal-logs.sh
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: logs-release-windows
@@ -165,19 +168,18 @@ jobs:
         run: |
           echo "::error::APPLE_SIGNING_IDENTITY is not set"
           exit 1
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@v7
         with:
           path: public
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@v7
         with:
           repository: EmuVSM/emu-vsm
           ref: ${{ needs.source.outputs.sha }}
           ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
           persist-credentials: false
           path: src
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
-          toolchain: "1.100.1"
           targets: thumbv7m-none-eabi
       - name: Tools
         run: public/scripts/quiet.sh tools cargo install cargo-packager --version 0.11.8 --locked
@@ -196,7 +198,6 @@ jobs:
           API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
         run: |
           if [ "$SIGN" = true ]; then
-            # cargo-packager reads the identity only from its settings file.
             grep -qx '\[macos\]' Packager.toml
             awk -v id="$IDENTITY" '{ print } $0 == "[macos]" { print "signing-identity = \"" id "\"" }' Packager.toml >Packager.signed
             mv Packager.signed Packager.toml
@@ -206,7 +207,6 @@ jobs:
           fi
           ../public/scripts/quiet.sh package cargo packager -c Packager.toml --formats dmg
           if [ "$SIGN" = true ]; then
-            # The packager notarizes the app, not the disk image around it.
             dmg=$(ls target/packages/*.dmg)
             ../public/scripts/quiet.sh notarize xcrun notarytool submit "$dmg" --wait \
               --key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER"
@@ -214,7 +214,7 @@ jobs:
             ../public/scripts/quiet.sh assess spctl --assess --type open --context context:primary-signature "$dmg"
           fi
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@v7
         with:
           name: installer-macos
           path: src/target/packages/*.dmg
@@ -224,7 +224,7 @@ jobs:
         env:
           LOG_PASSPHRASE: ${{ secrets.LOG_PASSPHRASE }}
         run: public/scripts/seal-logs.sh
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: logs-release-macos
@@ -234,22 +234,20 @@ jobs:
 
   linux:
     needs: [source, gates]
-    # The oldest runner: an AppImage needs a glibc at least as new as its builder's.
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@v7
         with:
           path: public
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@v7
         with:
           repository: EmuVSM/emu-vsm
           ref: ${{ needs.source.outputs.sha }}
           ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
           persist-credentials: false
           path: src
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
-          toolchain: "1.100.1"
           targets: thumbv7m-none-eabi
       - name: System libraries
         run: |
@@ -262,7 +260,7 @@ jobs:
       - name: Package
         working-directory: src
         run: ../public/scripts/quiet.sh package cargo packager -c Packager.toml --formats appimage
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@v7
         with:
           name: installer-linux
           path: src/target/packages/*.AppImage
@@ -272,7 +270,7 @@ jobs:
         env:
           LOG_PASSPHRASE: ${{ secrets.LOG_PASSPHRASE }}
         run: public/scripts/seal-logs.sh
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@v7
         if: failure()
         with:
           name: logs-release-linux
@@ -286,7 +284,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: installer-*
           merge-multiple: true
