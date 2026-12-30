@@ -232,54 +232,8 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  linux:
-    needs: [source, gates]
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          path: public
-      - uses: actions/checkout@v7
-        with:
-          repository: EmuVSM/emu-vsm
-          ref: ${{ needs.source.outputs.sha }}
-          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
-          persist-credentials: false
-          path: src
-      - uses: dtolnay/rust-toolchain@1.100.1
-        with:
-          targets: thumbv7m-none-eabi
-      - name: System libraries
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev libfuse2
-      - name: Tools
-        run: public/scripts/quiet.sh tools cargo install cargo-packager --version 0.11.8 --locked
-      - name: Package
-        working-directory: src
-        run: ../public/scripts/quiet.sh package cargo packager -c Packager.toml --formats appimage
-      - uses: actions/upload-artifact@v7
-        with:
-          name: installer-linux
-          path: src/target/packages/*.AppImage
-          if-no-files-found: error
-      - name: Encrypt logs
-        if: failure()
-        env:
-          LOG_PASSPHRASE: ${{ secrets.LOG_PASSPHRASE }}
-        run: public/scripts/seal-logs.sh
-      - uses: actions/upload-artifact@v7
-        if: failure()
-        with:
-          name: logs-release-linux
-          path: logs.tar.gz.enc
-          if-no-files-found: ignore
-          retention-days: 7
-
   publish:
-    needs: [source, windows, macos, linux]
+    needs: [source, windows, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
